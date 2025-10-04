@@ -1,0 +1,160 @@
+name: Backend Automation Workflow
+
+on:
+  repository_dispatch:
+    types: [execute-task]
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: 'Task ID to execute'
+        required: true
+        type: string
+      prompt:
+        description: 'Task prompt/description'
+        required: true
+        type: string
+
+env:
+  NODE_VERSION: '20.x'
+
+jobs:
+  execute-automation-task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    
+    steps:
+      - name: Checkout Backend Code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Install Dependencies
+        run: npm ci
+      
+      - name: Execute Task
+        id: execute_task
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+          GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
+          GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+          GEMINI_API_KEY_6: ${{ secrets.GEMINI_API_KEY_6 }}
+          GEMINI_API_KEY_7: ${{ secrets.GEMINI_API_KEY_7 }}
+          GEMINI_API_KEY_8: ${{ secrets.GEMINI_API_KEY_8 }}
+          GEMINI_API_KEY_9: ${{ secrets.GEMINI_API_KEY_9 }}
+          GEMINI_API_KEY_10: ${{ secrets.GEMINI_API_KEY_10 }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          TASK_ID: ${{ github.event.client_payload.task_id || inputs.task_id }}
+          PROMPT: ${{ github.event.client_payload.prompt || inputs.prompt }}
+        run: |
+          echo "Executing task: $TASK_ID"
+          echo "Prompt: $PROMPT"
+          node -e "
+          const { storage } = require('./dist/storage.js');
+          const { createExecutionPlan, executeStep } = require('./dist/gemini.js');
+          
+          async function executeTask() {
+            try {
+              const task = await storage.getTask(process.env.TASK_ID);
+              if (!task) {
+                console.error('Task not found');
+                process.exit(1);
+              }
+              
+              console.log('Task found:', task.title);
+              console.log('Starting execution...');
+              
+              // Update task status
+              await storage.updateTask(process.env.TASK_ID, { 
+                status: 'running',
+                githubActionUrl: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+              });
+              
+              // Execute task logic
+              const [globalTools, privateTools] = await Promise.all([
+                storage.getGlobalTools(),
+                storage.getToolsByClient(task.clientId),
+              ]);
+              
+              const availableTools = [...globalTools, ...privateTools].map(t => t.name);
+              
+              const plan = await createExecutionPlan(task.prompt, availableTools);
+              
+              await storage.updateTask(process.env.TASK_ID, {
+                result: { type: 'plan', plan }
+              });
+              
+              // Execute each step
+              const results = [];
+              for (const step of plan.steps) {
+                const result = await executeStep(step, {
+                  clientId: task.clientId,
+                  taskId: task.id,
+                  availableApiKeys: {}
+                });
+                
+                results.push(result);
+                
+                if (!result.success) {
+                  await storage.updateTask(process.env.TASK_ID, {
+                    status: 'failed',
+                    result: { type: 'execution_error', error: result.error, completedSteps: results }
+                  });
+                  
+                  console.error('Step failed:', result.error);
+                  process.exit(1);
+                }
+              }
+              
+              // Mark as completed
+              await storage.updateTask(process.env.TASK_ID, {
+                status: 'completed',
+                result: { type: 'execution_complete', results }
+              });
+              
+              console.log('Task completed successfully');
+            } catch (error) {
+              console.error('Error executing task:', error);
+              
+              await storage.updateTask(process.env.TASK_ID, { 
+                status: 'failed',
+                result: { type: 'error', message: error.message }
+              });
+              
+              process.exit(1);
+            }
+          }
+          
+          executeTask();
+          "
+      
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: task-execution-logs
+          path: |
+            *.log
+            output/**
+          retention-days: 7
+      
+      - name: Notify Frontend on Success
+        if: success()
+        run: |
+          echo "Task completed successfully"
+          echo "Results will be available via API"
+      
+      - name: Notify Frontend on Failure
+        if: failure()
+        run: |
+          echo "Task execution failed"
+          echo "Check logs for details"
